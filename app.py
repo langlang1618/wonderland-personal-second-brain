@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import logging
 import os
 import re
 import sys
@@ -32,6 +34,17 @@ INDEX_HTML = APP_ROOT / "templates" / "index.html"
 HISTORY_LIMIT = 50
 CANCEL_TIMEOUT_SECONDS = 5
 PROFILE_REGISTRY = ProfileRegistry()
+LOGGER = logging.getLogger("wonderland")
+
+
+SOURCE_TYPE_AUTO = "auto"
+SOURCE_TYPE_DOUYIN = "douyin"
+SOURCE_TYPE_STANDARD = "standard"
+ALLOWED_SOURCE_TYPES = frozenset(
+    {SOURCE_TYPE_AUTO, SOURCE_TYPE_DOUYIN, SOURCE_TYPE_STANDARD}
+)
+DOUYIN_PROFILE_VALUES = frozenset({"finance", "ai", "startup", "custom"})
+DEFAULT_DOUYIN_PROFILE_ID = "ai"
 
 
 class JobCreateRequest(BaseModel):
@@ -40,6 +53,7 @@ class JobCreateRequest(BaseModel):
     source: str = Field(min_length=1)
     title: str = Field(min_length=1)
     profile_id: str | None = None
+    source_type: str | None = None
 
 
 @dataclass(slots=True)
@@ -49,6 +63,7 @@ class JobRecord:
     job_id: str
     source: str
     title: str | None
+    source_type: str = SOURCE_TYPE_AUTO
     status: str = "queued"
     log_path: Path = field(default_factory=Path)
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
@@ -73,7 +88,9 @@ JOBS: dict[str, JobRecord] = {}
 async def index() -> HTMLResponse:
     """Return the local Wonderland page."""
 
-    return HTMLResponse(INDEX_HTML.read_text(encoding="utf-8"))
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    html = html.replace('src="/static/app.js"', f'src="{_static_asset_url("app.js")}"')
+    return HTMLResponse(html)
 
 
 @app.post("/api/jobs")
@@ -89,7 +106,16 @@ async def create_job(payload: JobCreateRequest) -> dict[str, Any]:
     title = payload.title.strip()
     if not title:
         raise HTTPException(status_code=400, detail="Please enter a note title.")
-    profile = _resolve_profile(payload.profile_id)
+    source_type = _normalize_source_type(payload.source_type)
+    if source_type == SOURCE_TYPE_DOUYIN and _existing_vault_path() is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Obsidian vault path is required. Pass --vault or set OBSIDIAN_VAULT_PATH.",
+        )
+    if source_type == SOURCE_TYPE_DOUYIN and not payload.profile_id:
+        profile = _resolve_profile(DEFAULT_DOUYIN_PROFILE_ID)
+    else:
+        profile = _resolve_profile(payload.profile_id)
     job_id = uuid.uuid4().hex
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
     log_path = JOBS_DIR / f"{job_id}.log"
@@ -97,6 +123,7 @@ async def create_job(payload: JobCreateRequest) -> dict[str, Any]:
         job_id=job_id,
         source=source,
         title=title,
+        source_type=source_type,
         log_path=log_path,
         profile_id=profile.id,
         profile_display_name=profile.display_name,
@@ -105,6 +132,13 @@ async def create_job(payload: JobCreateRequest) -> dict[str, Any]:
     )
     JOBS[job_id] = record
     _persist_job(record)
+    script_name = _script_name_for_source_type(source_type)
+    LOGGER.info(
+        "Wonderland job accepted job_id=%s source_type=%s script=%s",
+        job_id,
+        source_type,
+        script_name,
+    )
     _create_background_task(_run_job(record))
     return _job_payload(record)
 
@@ -154,7 +188,12 @@ async def _run_job(record: JobRecord) -> None:
     record.updated_at = datetime.now(timezone.utc).isoformat()
     _persist_job(record)
     profile = _resolve_profile(record.profile_id)
-    command = _build_command(record.source, record.title, profile)
+    command = _build_command(
+        record.source,
+        record.title,
+        profile,
+        source_type=record.source_type,
+    )
     _write_log_header(record, command)
     env = os.environ.copy()
     env["PYTHONPATH"] = _merge_pythonpath(env.get("PYTHONPATH"))
@@ -240,10 +279,39 @@ def _build_command(
     source: str,
     title: str | None,
     profile: KnowledgeProductProfile | None = None,
+    source_type: str | None = None,
 ) -> list[str]:
-    """Build the v1.3.2 CLI command with Wonderland defaults."""
+    """Build the CLI command for the selected source type."""
 
     selected_profile = profile or PROFILE_REGISTRY.get(DEFAULT_PROFILE_ID)
+    kind = _normalize_source_type(source_type)
+    if kind == SOURCE_TYPE_DOUYIN:
+        vault = _existing_vault_path()
+        if vault is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Obsidian vault path is required. Pass --vault or set OBSIDIAN_VAULT_PATH.",
+            )
+        command = [
+            str(_python_executable()),
+            "scripts/run_douyin_pipeline.py",
+            "--source",
+            source,
+            "--vault",
+            str(vault),
+            "--profile",
+            _douyin_profile_value(selected_profile),
+            "--model-size",
+            "small",
+            "--language",
+            "zh",
+            "--chunk-minutes",
+            "30",
+        ]
+        if title:
+            command.extend(["--title", title])
+        return command
+
     command = [
         str(_python_executable()),
         "scripts/run_full_course_pipeline.py",
@@ -270,6 +338,60 @@ def _build_command(
     return command
 
 
+def _normalize_source_type(value: str | None) -> str:
+    if value is None:
+        return SOURCE_TYPE_AUTO
+    text = value.strip()
+    if not text:
+        return SOURCE_TYPE_AUTO
+    if text not in ALLOWED_SOURCE_TYPES:
+        raise HTTPException(status_code=400, detail="Unsupported source type.")
+    return text
+
+
+def _script_name_for_source_type(source_type: str) -> str:
+    if source_type == SOURCE_TYPE_DOUYIN:
+        return "scripts/run_douyin_pipeline.py"
+    return "scripts/run_full_course_pipeline.py"
+
+
+def _static_asset_url(filename: str) -> str:
+    path = APP_ROOT / "static" / filename
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+    return f"/static/{filename}?v={digest}"
+
+
+def _douyin_profile_value(profile: KnowledgeProductProfile) -> str:
+    if profile.id in DOUYIN_PROFILE_VALUES:
+        return profile.id
+    if profile.effective_prompt_profile in DOUYIN_PROFILE_VALUES:
+        return profile.effective_prompt_profile
+    return DEFAULT_DOUYIN_PROFILE_ID
+
+
+def _existing_vault_path() -> Path | None:
+    value = os.environ.get("OBSIDIAN_VAULT_PATH")
+    if value and value.strip():
+        return Path(value.strip())
+    env_file = APP_ROOT / ".env"
+    if not env_file.exists():
+        return None
+    try:
+        lines = env_file.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, raw_value = line.split("=", 1)
+        if name.strip() != "OBSIDIAN_VAULT_PATH":
+            continue
+        value = raw_value.strip().strip("'").strip('"')
+        return Path(value) if value else None
+    return None
+
+
 def _python_executable() -> Path:
     venv_python = APP_ROOT / "venv" / "bin" / "python"
     return venv_python if venv_python.exists() else Path(sys.executable)
@@ -284,6 +406,7 @@ def _job_payload(record: JobRecord) -> dict[str, Any]:
         "job_id": record.job_id,
         "source": record.source,
         "title": record.title,
+        "source_type": record.source_type,
         "status": record.status,
         "created_at": record.created_at,
         "updated_at": record.updated_at,
@@ -349,6 +472,7 @@ def _record_from_history(item: dict[str, Any]) -> JobRecord:
         job_id=str(item.get("job_id", "")),
         source=str(item.get("source", "")),
         title=item.get("title"),
+        source_type=str(item.get("source_type") or SOURCE_TYPE_AUTO),
         status=str(item.get("status", "queued")),
         log_path=Path(str(item.get("log_path", ""))),
         created_at=str(item.get("created_at", datetime.now(timezone.utc).isoformat())),
@@ -381,9 +505,16 @@ def _write_log_header(record: JobRecord, command: list[str]) -> None:
                 f"[INFO] created_at: {record.created_at}",
                 f"[INFO] source: {record.source}",
                 f"[INFO] title: {record.title or ''}",
+                f"[INFO] source_type: {record.source_type}",
+                f"[INFO] received source_type: {record.source_type}",
+                f"[INFO] script: {_script_name_for_source_type(record.source_type)}",
                 f"[INFO] profile: {record.profile_display_name} ({record.profile_id})",
                 f"[INFO] output_folder: {record.output_folder}",
-                "[INFO] Running full course pipeline",
+                (
+                    "[INFO] Running Douyin pipeline"
+                    if record.source_type == SOURCE_TYPE_DOUYIN
+                    else "[INFO] Running full course pipeline"
+                ),
                 f"[INFO] command: {_redacted_command(command)}",
                 "",
             ]

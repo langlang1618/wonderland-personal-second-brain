@@ -42,3 +42,8 @@ data/transcripts/*
 
 # Accidental local Obsidian output when OBSIDIAN_VAULT_PATH is empty
 AI Knowledge Pipeline/
+.DS_Store
+
+# Runtime diagnostic logs under tmp; keep the directory itself
+data/tmp/*
+!data/tmp/.gitkeep

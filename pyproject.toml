@@ -38,6 +38,9 @@ dependencies = [
 dev = [
   "pytest>=8",
 ]
+browser = [
+  "playwright>=1.50",
+]
 openai = [
   "openai>=1.0",
 ]

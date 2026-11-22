@@ -1,4 +1,5 @@
 const form = document.querySelector("#job-form");
+const sourceTypeSelect = document.querySelector("#source-type");
 const sourceInput = document.querySelector("#source");
 const titleInput = document.querySelector("#title");
 const profileSelect = document.querySelector("#profile");
@@ -18,6 +19,25 @@ const recentJobsList = document.querySelector("#recent-jobs-list");
 let activeJobId = null;
 let pollTimer = null;
 let recentJobs = [];
+let lastStandardProfile = profileSelect ? profileSelect.value || "finance" : "finance";
+const SOURCE_PLACEHOLDERS = {
+  auto: "Paste an m3u8 link or local file path",
+  standard: "Paste an m3u8 link or local file path",
+  douyin: "Paste a Douyin video or user page link",
+};
+
+if (sourceTypeSelect) {
+  sourceTypeSelect.addEventListener("change", () => {
+    const sourceType = sourceTypeSelect.value || "auto";
+    if (sourceType === "douyin") {
+      lastStandardProfile = profileSelect.value || lastStandardProfile;
+      profileSelect.value = "ai";
+    } else {
+      profileSelect.value = lastStandardProfile || profileSelect.value;
+    }
+    sourceInput.placeholder = SOURCE_PLACEHOLDERS[sourceType] || SOURCE_PLACEHOLDERS.auto;
+  });
+}
 
 logToggle.addEventListener("click", () => {
   const isCollapsed = logPanel.classList.toggle("is-collapsed");
@@ -29,6 +49,8 @@ form.addEventListener("submit", async (event) => {
   const source = sourceInput.value.trim();
   const title = titleInput.value.trim();
   const profileId = profileSelect.value || "finance";
+  const sourceTypeNode = document.querySelector("#source-type");
+  const sourceType = (sourceTypeNode && sourceTypeNode.value) || "auto";
   if (!source) {
     showValidationMessage("Please enter a source link or local file path.");
     sourceInput.focus();
@@ -50,7 +72,7 @@ form.addEventListener("submit", async (event) => {
     const response = await fetch("/api/jobs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ source, title, profile_id: profileId }),
+      body: JSON.stringify({ source, title, profile_id: profileId, source_type: sourceType }),
     });
     const payload = await response.json();
     if (!response.ok) {
@@ -152,6 +174,10 @@ async function restoreLatestJob() {
       jobIdText.textContent = activeJobId;
       sourceInput.value = latestJob.source || sourceInput.value;
       titleInput.value = latestJob.title || titleInput.value;
+      if (sourceTypeSelect) {
+        sourceTypeSelect.value = latestJob.source_type || "auto";
+        sourceInput.placeholder = SOURCE_PLACEHOLDERS[sourceTypeSelect.value] || SOURCE_PLACEHOLDERS.auto;
+      }
       profileSelect.value = latestJob.profile_id || profileSelect.value;
       setStatus(displayStatus(latestJob.status), stateName(latestJob.status));
       setRunningControls(true);
@@ -181,6 +207,12 @@ function stopPolling() {
     window.clearInterval(pollTimer);
     pollTimer = null;
   }
+}
+
+function displaySourceType(sourceType) {
+  if (sourceType === "douyin") return "Douyin";
+  if (sourceType === "standard") return "YouTube / m3u8 / Local";
+  return "Auto";
 }
 
 function displayStatus(status) {
@@ -245,7 +277,7 @@ function renderRecentJobItem(job) {
   title.textContent = job.title || "Untitled";
 
   const meta = document.createElement("span");
-  meta.textContent = `${job.profile_display_name || "Finance"} / ${displayStatus(job.status)} · ${formatDate(job.created_at)}`;
+  meta.textContent = `${displaySourceType(job.source_type)} · ${job.profile_display_name || "Finance"} / ${displayStatus(job.status)} · ${formatDate(job.created_at)}`;
 
   main.append(title, meta);
   item.append(main);
@@ -266,6 +298,10 @@ function renderRecentJobItem(job) {
     jobIdText.textContent = activeJobId;
     sourceInput.value = job.source || sourceInput.value;
     titleInput.value = job.title || titleInput.value;
+    if (sourceTypeSelect) {
+      sourceTypeSelect.value = job.source_type || "auto";
+      sourceInput.placeholder = SOURCE_PLACEHOLDERS[sourceTypeSelect.value] || SOURCE_PLACEHOLDERS.auto;
+    }
     profileSelect.value = job.profile_id || profileSelect.value;
     logPanel.classList.remove("is-collapsed");
     logToggle.textContent = "Hide Logs";

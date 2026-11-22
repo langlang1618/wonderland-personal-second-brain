@@ -1,3 +1,5 @@
+import asyncio
+import hashlib
 import json
 from pathlib import Path
 
@@ -332,3 +334,352 @@ def test_wonderland_extracts_obsidian_note_path_from_output() -> None:
     )
 
     assert wonderland._extract_obsidian_note_path(text) == "/Users/langlang/Vault/Course.md"
+
+
+def test_wonderland_home_includes_source_type_selector() -> None:
+    client = TestClient(wonderland.app)
+
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert 'id="source-type"' in response.text
+    assert '<option value="auto" selected>Auto</option>' in response.text
+    assert '<option value="douyin">Douyin</option>' in response.text
+    assert '<option value="standard">YouTube / m3u8 / Local</option>' in response.text
+    assert 'id="source"' in response.text
+    assert '<option value="finance" selected>Finance</option>' in response.text
+    app_js = Path("static/app.js").read_text(encoding="utf-8")
+    assert "source_type: sourceType" in app_js
+    assert 'document.querySelector("#source-type")' in app_js
+
+
+def _silence_background(monkeypatch) -> None:
+    def fake_create_background_task(coro):
+        coro.close()
+        return None
+
+    monkeypatch.setattr(wonderland, "_create_background_task", fake_create_background_task)
+
+
+def test_wonderland_default_and_auto_use_unchanged_full_command(monkeypatch, tmp_path) -> None:
+    wonderland.JOBS.clear()
+    monkeypatch.setattr(wonderland, "JOBS_DIR", tmp_path / "jobs")
+    _silence_background(monkeypatch)
+    client = TestClient(wonderland.app)
+
+    omitted = client.post(
+        "/api/jobs",
+        json={"source": "https://example.com/course.m3u8", "title": "课程A"},
+    )
+    explicit = client.post(
+        "/api/jobs",
+        json={
+            "source": "https://example.com/course.m3u8",
+            "title": "课程A",
+            "source_type": "auto",
+        },
+    )
+    assert omitted.status_code == 200
+    assert explicit.status_code == 200
+    omitted_job = wonderland.JOBS[omitted.json()["job_id"]]
+    explicit_job = wonderland.JOBS[explicit.json()["job_id"]]
+    assert omitted_job.source_type == "auto"
+    assert explicit_job.source_type == "auto"
+    expected = wonderland._build_command("https://example.com/course.m3u8", "课程A")
+    assert expected[1:] == [
+        "scripts/run_full_course_pipeline.py",
+        "--source",
+        "https://example.com/course.m3u8",
+        "--source-type",
+        "auto",
+        "--profile",
+        "finance",
+        "--tags",
+        "finance,course,whisper-small,wonderland",
+        "--model-size",
+        "small",
+        "--language",
+        "zh",
+        "--chunk-minutes",
+        "30",
+        "--cleanup",
+        "raw,chunks",
+        "--skip-existing",
+        "--title",
+        "课程A",
+    ]
+    assert wonderland._build_command(omitted_job.source, omitted_job.title) == expected
+    assert (
+        wonderland._build_command(
+            explicit_job.source,
+            explicit_job.title,
+            source_type="auto",
+        )
+        == expected
+    )
+
+
+def test_wonderland_standard_source_type_uses_full_runner_command(monkeypatch, tmp_path) -> None:
+    wonderland.JOBS.clear()
+    monkeypatch.setattr(wonderland, "JOBS_DIR", tmp_path / "jobs")
+    _silence_background(monkeypatch)
+    client = TestClient(wonderland.app)
+
+    response = client.post(
+        "/api/jobs",
+        json={
+            "source": "/tmp/course.mp4",
+            "title": "本地课",
+            "source_type": "standard",
+        },
+    )
+    assert response.status_code == 200
+    job = wonderland.JOBS[response.json()["job_id"]]
+    assert job.source_type == "standard"
+    command = wonderland._build_command(job.source, job.title, source_type=job.source_type)
+    assert command[1] == "scripts/run_full_course_pipeline.py"
+    assert "scripts/run_douyin_pipeline.py" not in command
+    assert command[1:] == wonderland._build_command(job.source, job.title)[1:]
+
+
+def test_wonderland_douyin_source_type_uses_douyin_defaults(monkeypatch, tmp_path) -> None:
+    wonderland.JOBS.clear()
+    vault = tmp_path / "vault"
+    monkeypatch.setattr(wonderland, "JOBS_DIR", tmp_path / "jobs")
+    monkeypatch.setenv("OBSIDIAN_VAULT_PATH", str(vault))
+    _silence_background(monkeypatch)
+    client = TestClient(wonderland.app)
+
+    response = client.post(
+        "/api/jobs",
+        json={
+            "source": "https://www.douyin.com/video/123",
+            "title": "抖音测试",
+            "source_type": "douyin",
+        },
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    job = wonderland.JOBS[payload["job_id"]]
+    assert job.source_type == "douyin"
+    assert job.profile_id == "ai"
+    assert payload["source_type"] == "douyin"
+    command = wonderland._build_command(
+        job.source,
+        job.title,
+        wonderland.PROFILE_REGISTRY.get(job.profile_id),
+        source_type=job.source_type,
+    )
+    assert command[1:] == [
+        "scripts/run_douyin_pipeline.py",
+        "--source",
+        "https://www.douyin.com/video/123",
+        "--vault",
+        str(vault),
+        "--profile",
+        "ai",
+        "--model-size",
+        "small",
+        "--language",
+        "zh",
+        "--chunk-minutes",
+        "30",
+        "--title",
+        "抖音测试",
+    ]
+    assert "scripts/run_full_course_pipeline.py" not in command
+    assert "--cleanup" not in command
+    assert "--skip-existing" not in command
+    assert "--headful" not in command
+    assert "--tags" not in command
+    history = json.loads((tmp_path / "jobs" / "history.json").read_text(encoding="utf-8"))
+    assert history[0]["source_type"] == "douyin"
+
+
+def test_wonderland_rejects_invalid_source_type_without_creating_job(monkeypatch, tmp_path) -> None:
+    wonderland.JOBS.clear()
+    monkeypatch.setattr(wonderland, "JOBS_DIR", tmp_path / "jobs")
+    created = []
+
+    def fake_create_background_task(coro):
+        created.append(True)
+        coro.close()
+        return None
+
+    monkeypatch.setattr(wonderland, "_create_background_task", fake_create_background_task)
+    client = TestClient(wonderland.app)
+
+    response = client.post(
+        "/api/jobs",
+        json={
+            "source": "https://example.com/course.m3u8",
+            "title": "课程A",
+            "source_type": "tiktok",
+        },
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Unsupported source type."
+    assert wonderland.JOBS == {}
+    assert created == []
+    history_path = tmp_path / "jobs" / "history.json"
+    assert not history_path.exists()
+
+
+def test_wonderland_history_records_source_type_and_compat_old_records(monkeypatch, tmp_path) -> None:
+    wonderland.JOBS.clear()
+    monkeyland_jobs = tmp_path / "jobs"
+    monkeypatch.setattr(wonderland, "JOBS_DIR", monkeyland_jobs)
+    monkeyland_jobs.mkdir(parents=True)
+    history_path = monkeyland_jobs / "history.json"
+    history_path.write_text(
+        json.dumps(
+            [
+                {
+                    "job_id": "old-job",
+                    "source": "/tmp/course.mp4",
+                    "title": "旧任务",
+                    "status": "success",
+                    "log_path": str(monkeyland_jobs / "old-job.log"),
+                    "created_at": "2026-01-01T00:00:00+00:00",
+                    "updated_at": "2026-01-01T00:00:00+00:00",
+                    "returncode": 0,
+                    "obsidian_note_path": None,
+                    "error": None,
+                    "pid": None,
+                    "profile_id": "finance",
+                    "profile_display_name": "Finance",
+                    "prompt_profile": "finance",
+                    "output_folder": "AI Knowledge Pipeline/finance",
+                }
+            ],
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    client = TestClient(wonderland.app)
+    response = client.get("/api/jobs")
+    assert response.status_code == 200
+    jobs = response.json()
+    assert jobs[0]["job_id"] == "old-job"
+    assert jobs[0]["source_type"] == "auto"
+
+
+def test_wonderland_home_cache_busts_app_js() -> None:
+    digest = hashlib.sha256(Path("static/app.js").read_bytes()).hexdigest()[:12]
+    expected = f'src="/static/app.js?v={digest}"'
+    response = TestClient(wonderland.app).get("/")
+    assert expected in response.text
+    assert response.text.count("/static/app.js") == 1
+    app_js = Path("static/app.js").read_text(encoding="utf-8")
+    assert 'document.querySelector("#source-type")' in app_js
+    assert "source_type: sourceType" in app_js
+    submit = app_js[app_js.find('addEventListener("submit"'):]
+    assert 'document.querySelector("#source-type")' in submit
+
+
+def test_wonderland_run_job_subprocess_uses_douyin_script(monkeypatch, tmp_path) -> None:
+    wonderland.JOBS.clear()
+    monkeypatch.setattr(wonderland, "JOBS_DIR", tmp_path / "jobs")
+    vault = tmp_path / "vault"
+    monkeypatch.setenv("OBSIDIAN_VAULT_PATH", str(vault))
+    captured = {}
+
+    class FakeStdout:
+        def __init__(self) -> None:
+            self.sent = False
+
+        async def readline(self):
+            if self.sent:
+                return b""
+            self.sent = True
+            return b"obsidian_note_path: /tmp/note.md\n"
+
+    class FakeProc:
+        def __init__(self) -> None:
+            self.pid = 4321
+            self.stdout = FakeStdout()
+            self.returncode = 0
+
+        async def wait(self) -> int:
+            return 0
+
+    async def fake_exec(*command, **kwargs):
+        captured["command"] = list(command)
+        return FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    record = wonderland.JobRecord(
+        job_id="job-dy",
+        source="https://www.douyin.com/video/123",
+        title="抖音测试",
+        source_type="douyin",
+        log_path=tmp_path / "jobs" / "job-dy.log",
+        profile_id="ai",
+        profile_display_name="AI / Tech",
+        prompt_profile="ai",
+        output_folder="AI Knowledge Pipeline/ai",
+    )
+    asyncio.run(wonderland._run_job(record))
+    command = captured["command"]
+    assert command[1] == "scripts/run_douyin_pipeline.py"
+    assert "scripts/run_full_course_pipeline.py" not in command
+    assert "--source-type" not in command
+    assert command[command.index("--profile") + 1] == "ai"
+    assert command[command.index("--model-size") + 1] == "small"
+    assert command[command.index("--language") + 1] == "zh"
+    assert command[command.index("--vault") + 1] == str(vault)
+    log_text = record.log_path.read_text(encoding="utf-8")
+    assert "[INFO] received source_type: douyin" in log_text
+    assert "[INFO] script: scripts/run_douyin_pipeline.py" in log_text
+    assert record.source_type == "douyin"
+
+
+def test_wonderland_run_job_subprocess_uses_full_script_for_auto(monkeypatch, tmp_path) -> None:
+    wonderland.JOBS.clear()
+    monkeypatch.setattr(wonderland, "JOBS_DIR", tmp_path / "jobs")
+    captured = {}
+
+    class FakeStdout:
+        def __init__(self) -> None:
+            self.sent = False
+
+        async def readline(self):
+            if self.sent:
+                return b""
+            self.sent = True
+            return b"obsidian_note_path: /tmp/note.md\n"
+
+    class FakeProc:
+        def __init__(self) -> None:
+            self.pid = 4322
+            self.stdout = FakeStdout()
+            self.returncode = 0
+
+        async def wait(self) -> int:
+            return 0
+
+    async def fake_exec(*command, **kwargs):
+        captured["command"] = list(command)
+        return FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    record = wonderland.JobRecord(
+        job_id="job-auto",
+        source="https://example.com/course.m3u8",
+        title="课程A",
+        source_type="auto",
+        log_path=tmp_path / "jobs" / "job-auto.log",
+        profile_id="finance",
+        profile_display_name="Finance",
+        prompt_profile="finance",
+        output_folder="AI Knowledge Pipeline/finance",
+    )
+    asyncio.run(wonderland._run_job(record))
+    command = captured["command"]
+    assert command[1] == "scripts/run_full_course_pipeline.py"
+    assert "scripts/run_douyin_pipeline.py" not in command
+    assert command[command.index("--source-type") + 1] == "auto"
+    log_text = record.log_path.read_text(encoding="utf-8")
+    assert "[INFO] received source_type: auto" in log_text
+    assert "[INFO] script: scripts/run_full_course_pipeline.py" in log_text
