@@ -683,3 +683,76 @@ def test_wonderland_run_job_subprocess_uses_full_script_for_auto(monkeypatch, tm
     log_text = record.log_path.read_text(encoding="utf-8")
     assert "[INFO] received source_type: auto" in log_text
     assert "[INFO] script: scripts/run_full_course_pipeline.py" in log_text
+
+def test_wonderland_douyin_allows_empty_title(monkeypatch, tmp_path) -> None:
+    wonderland.JOBS.clear()
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    monkeypatch.setattr(wonderland, "JOBS_DIR", tmp_path / "jobs")
+    monkeypatch.setenv("OBSIDIAN_VAULT_PATH", str(vault))
+    _silence_background(monkeypatch)
+    client = TestClient(wonderland.app)
+
+    omitted = client.post(
+        "/api/jobs",
+        json={
+            "source": "https://www.douyin.com/video/123",
+            "source_type": "douyin",
+        },
+    )
+    blank = client.post(
+        "/api/jobs",
+        json={
+            "source": "https://www.douyin.com/video/456",
+            "title": "",
+            "source_type": "douyin",
+        },
+    )
+    assert omitted.status_code == 200
+    assert blank.status_code == 200
+    omitted_job = wonderland.JOBS[omitted.json()["job_id"]]
+    blank_job = wonderland.JOBS[blank.json()["job_id"]]
+    omitted_command = wonderland._build_command(
+        omitted_job.source,
+        omitted_job.title,
+        wonderland.PROFILE_REGISTRY.get(omitted_job.profile_id),
+        source_type=omitted_job.source_type,
+    )
+    blank_command = wonderland._build_command(
+        blank_job.source,
+        blank_job.title,
+        wonderland.PROFILE_REGISTRY.get(blank_job.profile_id),
+        source_type=blank_job.source_type,
+    )
+    assert omitted_command[1] == "scripts/run_douyin_pipeline.py"
+    assert blank_command[1] == "scripts/run_douyin_pipeline.py"
+    assert "scripts/run_full_course_pipeline.py" not in omitted_command
+    assert "--title" not in omitted_command
+    assert "--title" not in blank_command
+
+
+def test_wonderland_auto_and_standard_still_require_title(monkeypatch, tmp_path) -> None:
+    wonderland.JOBS.clear()
+    monkeypatch.setattr(wonderland, "JOBS_DIR", tmp_path / "jobs")
+    _silence_background(monkeypatch)
+    client = TestClient(wonderland.app)
+
+    auto_blank = client.post(
+        "/api/jobs",
+        json={"source": "https://example.com/course.m3u8", "title": "", "source_type": "auto"},
+    )
+    auto_missing = client.post(
+        "/api/jobs",
+        json={"source": "https://example.com/course.m3u8", "source_type": "auto"},
+    )
+    standard_blank = client.post(
+        "/api/jobs",
+        json={"source": "https://example.com/course.m3u8", "title": "   ", "source_type": "standard"},
+    )
+    assert auto_blank.status_code == 400
+    assert auto_missing.status_code == 400
+    assert standard_blank.status_code == 400
+    assert auto_blank.json()["detail"] == "Please enter a note title."
+    assert auto_missing.json()["detail"] == "Please enter a note title."
+    assert standard_blank.json()["detail"] == "Please enter a note title."
+    assert wonderland.JOBS == {}

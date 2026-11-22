@@ -40,6 +40,8 @@ class DouyinPlaybackResult:
     playback_url: str
     referer: str
     title: str = ""
+    source_title: str = ""
+    source_description: str = ""
     author: str = ""
     duration_seconds: float | None = None
     width: int | None = None
@@ -57,6 +59,9 @@ class DouyinFetchResult:
     raw_video_path: Path
     manifest_path: Path
     downloaded_at: str
+    source_title: str = ""
+    source_description: str = ""
+    source_platform: str = "douyin"
     retention_policy: str = "user_managed"
     keep_original: bool = True
 

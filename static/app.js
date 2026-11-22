@@ -36,6 +36,7 @@ if (sourceTypeSelect) {
       profileSelect.value = lastStandardProfile || profileSelect.value;
     }
     sourceInput.placeholder = SOURCE_PLACEHOLDERS[sourceType] || SOURCE_PLACEHOLDERS.auto;
+    updateTitleRequirement(sourceType);
   });
 }
 
@@ -56,7 +57,7 @@ form.addEventListener("submit", async (event) => {
     sourceInput.focus();
     return;
   }
-  if (!title) {
+  if (!title && sourceType !== "douyin") {
     showValidationMessage("Please enter a note title.");
     titleInput.focus();
     return;
@@ -110,7 +111,10 @@ stopButton.addEventListener("click", async () => {
   }
 });
 
-window.addEventListener("load", restoreLatestJob);
+window.addEventListener("load", () => {
+  updateTitleRequirement((sourceTypeSelect && sourceTypeSelect.value) || "auto");
+  restoreLatestJob();
+});
 
 async function refreshJob() {
   if (!activeJobId) return;
@@ -177,6 +181,7 @@ async function restoreLatestJob() {
       if (sourceTypeSelect) {
         sourceTypeSelect.value = latestJob.source_type || "auto";
         sourceInput.placeholder = SOURCE_PLACEHOLDERS[sourceTypeSelect.value] || SOURCE_PLACEHOLDERS.auto;
+        updateTitleRequirement(sourceTypeSelect.value);
       }
       profileSelect.value = latestJob.profile_id || profileSelect.value;
       setStatus(displayStatus(latestJob.status), stateName(latestJob.status));
@@ -207,6 +212,15 @@ function stopPolling() {
     window.clearInterval(pollTimer);
     pollTimer = null;
   }
+}
+
+function updateTitleRequirement(sourceType) {
+  if (!titleInput) return;
+  const required = sourceType !== "douyin";
+  titleInput.required = required;
+  titleInput.placeholder = required
+    ? "Give your note a clear title"
+    : "Optional for Douyin; leave empty to use the source title";
 }
 
 function displaySourceType(sourceType) {
@@ -301,6 +315,7 @@ function renderRecentJobItem(job) {
     if (sourceTypeSelect) {
       sourceTypeSelect.value = job.source_type || "auto";
       sourceInput.placeholder = SOURCE_PLACEHOLDERS[sourceTypeSelect.value] || SOURCE_PLACEHOLDERS.auto;
+      updateTitleRequirement(sourceTypeSelect.value);
     }
     profileSelect.value = job.profile_id || profileSelect.value;
     logPanel.classList.remove("is-collapsed");

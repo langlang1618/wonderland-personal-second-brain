@@ -17,6 +17,13 @@ from ai_knowledge_pipeline.modules.douyin import (
     PlaywrightDouyinResolver,
     download_playback,
 )
+from ai_knowledge_pipeline.modules.douyin.source_text import (
+    SOURCE_PLATFORM,
+    display_title_is_path_safe,
+    inject_douyin_source_markdown,
+    resolve_douyin_display_title,
+    safe_fs_slug,
+)
 from ai_knowledge_pipeline.modules.cleaning import KnowledgeProfileName
 from ai_knowledge_pipeline.modules.transcription import FasterWhisperModelSize
 from scripts.run_full_course_pipeline import (
@@ -44,8 +51,8 @@ def run_douyin_pipeline(
     downloader=download_playback,
 ) -> DouyinPipelineResult | None:
     resolver = resolver or PlaywrightDouyinResolver()
-    planned_title = title or "douyin-video"
-    course_dir = output_dir / _slugify(planned_title)
+    planned_slug = safe_fs_slug(title) if title and title.strip() else "douyin-video"
+    course_dir = output_dir / planned_slug
     raw_video_path = course_dir / "raw_video" / "course.mp4"
     if dry_run:
         print(f"Douyin dry-run: {source}")
@@ -55,8 +62,14 @@ def run_douyin_pipeline(
     playback = resolver.resolve(
         DouyinResolveRequest(source_url=source, headful=headful)
     )
-    final_title = title or playback.title or "douyin-video"
-    course_dir = output_dir / _slugify(final_title)
+    source_title = playback.source_title or playback.title or ""
+    source_description = playback.source_description
+    final_title = resolve_douyin_display_title(
+        title,
+        source_title,
+        playback.douyin_video_id,
+    )
+    course_dir = output_dir / safe_fs_slug(final_title, fallback=f"douyin-{playback.douyin_video_id or 'video'}")
     raw_video_path = course_dir / "raw_video" / "course.mp4"
     if skip_existing and raw_video_path.exists():
         fetch = _fetch_result(playback, final_title, raw_video_path, course_dir)
@@ -64,11 +77,12 @@ def run_douyin_pipeline(
         downloaded = downloader(playback, raw_video_path)
         fetch = _fetch_result(playback, final_title, downloaded, course_dir)
 
+    pipeline_title = final_title if display_title_is_path_safe(final_title) else safe_fs_slug(final_title)
     result = run_full_course_pipeline(
         FullCoursePipelineRequest(
             source=str(fetch.raw_video_path),
             source_type=FullCourseSourceType.LOCAL_VIDEO,
-            title=final_title,
+            title=pipeline_title,
             vault_path=vault,
             output_dir=Path("data/media_ingestion"),
             profile=profile,
@@ -79,22 +93,36 @@ def run_douyin_pipeline(
             cleanup="raw,chunks",
         )
     )
-    return DouyinPipelineResult(fetch=fetch, obsidian_note_path=result.obsidian_note_path)
+    note_path = _apply_douyin_note_metadata(
+        result,
+        display_title=final_title,
+        source_title=source_title,
+        source_description=source_description,
+        douyin_video_id=playback.douyin_video_id,
+    )
+    print(f"note_title: {final_title}")
+    return DouyinPipelineResult(fetch=fetch, obsidian_note_path=note_path)
 
 
 def _fetch_result(playback, title: str, path: Path, course_dir: Path) -> DouyinFetchResult:
     downloaded_at = datetime.now(timezone.utc).isoformat()
     manifest_path = course_dir / "manifest.json"
+    source_title = getattr(playback, "source_title", "") or getattr(playback, "title", "") or ""
+    source_description = getattr(playback, "source_description", "") or ""
     payload = {
+        "source_platform": SOURCE_PLATFORM,
+        "source_title": source_title,
+        "source_description": source_description,
+        "douyin_video_id": playback.douyin_video_id,
         "original_video_path": str(path),
         "source_url": playback.original_url,
         "normalized_url": playback.normalized_url,
-        "douyin_video_id": playback.douyin_video_id,
         "title": title,
         "downloaded_at": downloaded_at,
         "retention_policy": "user_managed",
         "keep_original": True,
     }
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return DouyinFetchResult(
         source_url=playback.original_url,
@@ -104,11 +132,42 @@ def _fetch_result(playback, title: str, path: Path, course_dir: Path) -> DouyinF
         raw_video_path=path,
         manifest_path=manifest_path,
         downloaded_at=downloaded_at,
+        source_title=source_title,
+        source_description=source_description,
+        source_platform=SOURCE_PLATFORM,
     )
 
 
+def _apply_douyin_note_metadata(result, *, display_title, source_title, source_description, douyin_video_id):
+    note_path = getattr(result, "obsidian_note_path", None)
+    candidates = []
+    if note_path is not None:
+        candidates.append(Path(note_path))
+    course_dir = getattr(result, "course_dir", None)
+    if course_dir is not None:
+        candidates.extend(sorted(Path(course_dir).glob("*.md")))
+        candidates.extend(sorted(Path(course_dir).rglob("*.md")))
+    seen: set[Path] = set()
+    for path in candidates:
+        resolved = path if path.is_absolute() else path
+        if resolved in seen or not resolved.exists() or resolved.suffix.lower() != ".md":
+            continue
+        seen.add(resolved)
+        original = resolved.read_text(encoding="utf-8")
+        updated = inject_douyin_source_markdown(
+            original,
+            display_title=display_title,
+            source_title=source_title,
+            source_description=source_description,
+            douyin_video_id=douyin_video_id,
+        )
+        if updated != original:
+            resolved.write_text(updated, encoding="utf-8")
+    return note_path
+
+
 def _slugify(value: str) -> str:
-    return "-".join(value.strip().split()) or "douyin-video"
+    return safe_fs_slug(value)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

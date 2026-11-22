@@ -7,6 +7,7 @@ from typing import Any
 
 from .errors import DouyinError, DouyinErrorCode
 from .normalizer import normalize_douyin_url
+from .source_text import extract_aweme_source_text
 from .types import DouyinPlaybackResult, DouyinResolveRequest
 
 
@@ -54,13 +55,16 @@ def parse_aweme_detail(
     if not isinstance(url, str) or not url:
         raise DouyinError(DouyinErrorCode.PLAYBACK_URL_NOT_FOUND, "Selected play_addr is empty.")
     author = detail.get("author") or {}
+    source_title, source_description = extract_aweme_source_text(detail)
     return DouyinPlaybackResult(
         original_url=request.source_url,
         normalized_url=normalized_url,
         douyin_video_id=aweme_id or candidate_id or "unknown",
         playback_url=url,
         referer=REFERER,
-        title=str(detail.get("desc") or "Douyin Video"),
+        title=source_title,
+        source_title=source_title,
+        source_description=source_description,
         author=str(author.get("nickname") or ""),
         duration_seconds=(float(video["duration"]) / 1000 if video.get("duration") else None),
         width=_int_or_none(video.get("width")),

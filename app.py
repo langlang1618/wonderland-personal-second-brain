@@ -51,7 +51,7 @@ class JobCreateRequest(BaseModel):
     """Request payload for creating one Wonderland job."""
 
     source: str = Field(min_length=1)
-    title: str = Field(min_length=1)
+    title: str | None = None
     profile_id: str | None = None
     source_type: str | None = None
 
@@ -103,10 +103,10 @@ async def create_job(payload: JobCreateRequest) -> dict[str, Any]:
             status_code=400,
             detail="Please enter a source link or local file path.",
         )
-    title = payload.title.strip()
-    if not title:
-        raise HTTPException(status_code=400, detail="Please enter a note title.")
+    title = (payload.title or "").strip()
     source_type = _normalize_source_type(payload.source_type)
+    if source_type != SOURCE_TYPE_DOUYIN and not title:
+        raise HTTPException(status_code=400, detail="Please enter a note title.")
     if source_type == SOURCE_TYPE_DOUYIN and _existing_vault_path() is None:
         raise HTTPException(
             status_code=400,
@@ -228,6 +228,9 @@ async def _run_job(record: JobRecord) -> None:
         note_path = _extract_obsidian_note_path(text)
         if note_path:
             record.obsidian_note_path = note_path
+        note_title = _extract_note_title(text)
+        if note_title and not (record.title or "").strip():
+            record.title = note_title
 
     returncode = await process.wait()
     record.returncode = returncode
@@ -237,6 +240,8 @@ async def _run_job(record: JobRecord) -> None:
     record.obsidian_note_path = record.obsidian_note_path or _extract_obsidian_note_path(
         log_text
     )
+    if not (record.title or "").strip():
+        record.title = _extract_note_title(log_text) or record.title
     if record.status == "cancelled":
         _persist_job(record)
         return
@@ -530,6 +535,15 @@ def _append_log(path: Path, text: str) -> None:
 
 def _extract_obsidian_note_path(text: str) -> str | None:
     matches = re.findall(r"obsidian_note_path:\s*(.+)", text)
+    for match in reversed(matches):
+        value = match.strip()
+        if value and value != "None":
+            return value
+    return None
+
+
+def _extract_note_title(text: str) -> str | None:
+    matches = re.findall(r"note_title:\s*(.+)", text)
     for match in reversed(matches):
         value = match.strip()
         if value and value != "None":
